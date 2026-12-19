@@ -1681,7 +1681,7 @@ mod tests {
                     );
                 }
                 owner
-                    .allocate_shared_cache(&core, &geometry, &layout)
+                    .allocate_shared_cache(&core, &geometry, &layout, &[])
                     .unwrap();
                 // Row 0 is the null sentinel row (aliased onto one zero granule when spanning
                 // multiple granules); verify rows 1..rows retain distinct backing and row 0 stays zero.
@@ -1935,7 +1935,7 @@ mod tests {
             assert_eq!(layout.fixed_segments(), (2, alignment, 0));
             layout.verify_physical_invariants(&geometry, 1);
             owner
-                .allocate_shared_cache(&core, &geometry, &layout)
+                .allocate_shared_cache(&core, &geometry, &layout, &[])
                 .unwrap();
 
             let mut row0 = vec![0xFFu8; geometry.row.unit_bytes as usize];
@@ -2651,7 +2651,7 @@ mod tests {
                     "expected parked snapshot rows to alias onto Host backing"
                 );
 
-                owner.allocate_shared_cache(&core, &g, &layout).unwrap();
+                owner.allocate_shared_cache(&core, &g, &layout, &[]).unwrap();
 
                 // Populate execution and parked snapshot rows.
                 let mut expected_rows: Vec<Vec<u8>> = (0..rows)
@@ -3000,7 +3000,7 @@ mod tests {
             let alignments = vec![alignment; g.planes.len()];
             let mut layout = Layout::new(&g, 3, &alignments, alignment).unwrap();
             layout.split_host_tier(&g, device_pages).unwrap();
-            owner.allocate_shared_cache(&core, &g, &layout).unwrap();
+            owner.allocate_shared_cache(&core, &g, &layout, &[]).unwrap();
             let cold: Vec<u64> = (device_pages..total_pages)
                 .filter(|&p| !layout.aliases.iter().any(|r| r.contains(&(p as u32))))
                 .collect();
@@ -3324,7 +3324,7 @@ mod tests {
             let (device_bytes, host_bytes) = layout.tier_bytes();
             assert!(host_bytes > 0);
 
-            owner.allocate_shared_cache(&core, &g, &layout).unwrap();
+            owner.allocate_shared_cache(&core, &g, &layout, &[]).unwrap();
 
             // Populate execution + parked snapshot rows and hot/cold pages across all 3 planes.
             let mut expected_rows: Vec<Vec<u8>> = (0..rows)
@@ -4740,11 +4740,15 @@ impl NativeResources {
         Ok(())
     }
 
+    /// `staging` holds device chunks mapped at declared KV staging ranges. They join the
+    /// stored plan, so wake remaps them, and are never zeroed: graphs write each staged
+    /// page before reading it.
     pub(super) unsafe fn allocate_shared_cache(
         &mut self,
         core: &Core,
         geometry: &CacheGeometry,
         layout: &Layout,
+        staging: &[PhysicalChunkPlan],
     ) -> Result<()> {
         unsafe {
             self.driver
@@ -4797,11 +4801,12 @@ impl NativeResources {
             } else {
                 None
             };
-            let plan = layout.physical_plan(
+            let mut plan = layout.physical_plan(
                 geometry,
                 &plane_nbytes,
                 host_properties.as_ref().map(|p| p.location),
             );
+            plan.chunks.extend_from_slice(staging);
             for chunk in &plan.chunks {
                 let borrowed: Vec<(&str, u64, u64)> = chunk
                     .mappings
@@ -4839,21 +4844,26 @@ impl NativeResources {
         geometries: &[CacheGeometry],
         layouts: &[Layout],
         replicated_allocs: &std::collections::HashSet<String>,
+        staging: &[Vec<PhysicalChunkPlan>],
         phase: &crate::startup::Phase,
     ) -> Result<()> {
         if ranks.len() <= 1 || replicated_allocs.is_empty() {
-            for (((rank, core), geometry), layout) in ranks
+            for ((((rank, core), geometry), layout), rank_staging) in ranks
                 .iter_mut()
                 .zip(cores.iter())
                 .zip(geometries.iter())
                 .zip(layouts.iter())
+                .zip(staging.iter().map(Vec::as_slice).chain(std::iter::repeat(&[][..])))
             {
                 phase.check_cancelled()?;
                 unsafe {
-                    rank.allocate_shared_cache(core, geometry, layout)?;
+                    rank.allocate_shared_cache(core, geometry, layout, rank_staging)?;
                 }
             }
             return Ok(());
+        }
+        if staging.iter().any(|chunks| !chunks.is_empty()) {
+            return Err(invalid("KV staging is not supported with replicated multi-rank caches"));
         }
         unsafe {
             let mut plane_nbytes_per_rank = Vec::with_capacity(ranks.len());

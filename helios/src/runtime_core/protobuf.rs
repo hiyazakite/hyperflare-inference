@@ -964,6 +964,42 @@ mod tests {
     }
 
     #[test]
+    fn kv_staging_reaches_prepared_contract_and_defaults_absent() {
+        let contract = |kv_staging| wire::ServingContract {
+            model_contract: Some(wire::ModelContract {
+                version: 3,
+                cache: Some(wire::CacheContract {
+                    page_tokens: 64,
+                    kv_staging,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let prepared = |contract: wire::ServingContract| {
+            let decoded = wire::ServingContract::decode(contract.encode_to_vec().as_slice()).unwrap();
+            let config = serving_contract(decoded, 8).unwrap();
+            serde_json::from_value::<Option<crate::model::contract::KvStaging>>(
+                config["model_contract"]["cache"]["kv_staging"].clone(),
+            )
+            .unwrap()
+        };
+        let staging = prepared(contract(Some(wire::KvStaging {
+            first_page: 4096,
+            pages: 1024,
+            arenas: vec![wire::StagingArena { planes: vec!["k".into(), "v".into()] }],
+            device_pages_buffer: "kv_device_pages".into(),
+        })))
+        .unwrap();
+        assert_eq!((staging.first_page, staging.pages), (4096, 1024));
+        assert_eq!(staging.arenas[0].planes, ["k", "v"]);
+        assert_eq!(staging.device_pages_buffer, "kv_device_pages");
+        // Cores written before the field existed decode with no staging range.
+        assert!(prepared(contract(None)).is_none());
+    }
+
+    #[test]
     fn supported_contract_versions_preserve_their_declared_version() {
         for version in [1, 2, 3] {
             let contract = wire::ServingContract {

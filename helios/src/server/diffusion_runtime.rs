@@ -3692,6 +3692,7 @@ pub(crate) mod tests {
                 vision: VisionCapabilities::disabled(),
                 cache: CacheContract {
                     codec_layout: None,
+                    kv_staging: None,
                     page_tokens: 0,
                     regions: Vec::new(),
                     page_tables: Vec::new(),

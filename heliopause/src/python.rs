@@ -1119,6 +1119,7 @@ mod binding_tests {
                 vision: VisionCapabilities::disabled(),
                 cache: CacheContract {
                     codec_layout: None,
+                    kv_staging: None,
                     page_tokens: 16,
                     regions: vec![],
                     page_tables: vec![],

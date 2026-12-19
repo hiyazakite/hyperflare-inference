@@ -63,6 +63,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
             vision: VisionCapabilities::disabled(),
             cache: CacheContract {
                 codec_layout: None,
+                kv_staging: None,
                 page_tokens: 64,
                 regions: Vec::new(),
                 page_tables: Vec::new(),

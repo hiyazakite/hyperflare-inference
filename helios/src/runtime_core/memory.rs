@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
-use crate::model::contract::CodecLayout;
+use crate::model::contract::{CodecLayout, KvStaging};
 use flare_selene::{CacheGeometry, Plane, geometry::CodecField};
 use super::{
     KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit, NativeModel, NativeResources,
@@ -75,6 +75,113 @@ pub struct KvPlaneBounds {
 pub(super) struct PendingCapacityPublication {
     pub targets: Vec<u64>,
     pub values: [u64; 2],
+    /// Each rank's `KvStaging.device_pages_buffer` address; empty without a staging range.
+    pub device_page_targets: Vec<u64>,
+    /// Device-backed KV page ids of each rank: ids at or above it are host-backed.
+    pub device_pages: u64,
+}
+
+/// Page ids admission may assign: the smallest `KV_PAGES` virtual maximum among
+/// `maxima`, capped at the first page of a declared staging range.
+pub(super) fn admissible_kv_pages(maxima: impl Iterator<Item = u64>, staging: Option<&KvStaging>) -> Option<u64> {
+    let extent = maxima.min()?;
+    Some(staging.map_or(extent, |staging| extent.min(staging.first_page)))
+}
+
+/// One rank's validated KV staging: one device chunk per arena, mapped at the staging range
+/// of every plane the arena names, and the bytes those chunks take from the device budget.
+#[derive(Clone, Debug)]
+pub(super) struct StagingPlan {
+    pub chunks: Vec<super::cache_memory::PhysicalChunkPlan>,
+    pub bytes: u64,
+}
+
+/// Validate a staging declaration against one rank's allocations and build its chunks.
+/// Every named plane must be a distinct unpinned `KV_PAGES` allocation whose virtual extent
+/// covers the range, planes of one arena must share a unit size, and the range must start
+/// and end on each plane's mapping alignment. The device-page buffer must be an eight-byte
+/// int64 execution buffer backed by an allocation.
+pub(super) fn kv_staging_plan(core: &Core, staging: &KvStaging) -> Result<StagingPlan> {
+    if staging.pages == 0 || staging.arenas.is_empty() {
+        return Err(invalid("KV staging declares no pages or no arena"));
+    }
+    let end = staging
+        .first_page
+        .checked_add(staging.pages)
+        .ok_or_else(|| invalid("KV staging range overflows"))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut chunks = Vec::with_capacity(staging.arenas.len());
+    let mut total = 0u64;
+    for arena in &staging.arenas {
+        if arena.planes.is_empty() {
+            return Err(invalid("KV staging arena names no plane"));
+        }
+        let mut unit = None;
+        let mut mappings = Vec::with_capacity(arena.planes.len());
+        for name in &arena.planes {
+            if !seen.insert(name.as_str()) {
+                return Err(invalid(format!("KV staging names plane {name} twice")));
+            }
+            let allocation = core
+                .allocations
+                .iter()
+                .find(|allocation| allocation.name == *name)
+                .ok_or_else(|| invalid(format!("KV staging names unknown plane {name}")))?;
+            let sizing = allocation
+                .sizing
+                .as_ref()
+                .filter(|sizing| sizing.capacity == 1)
+                .ok_or_else(|| invalid(format!("KV staging plane {name} is not a KV_PAGES allocation")))?;
+            if sizing.pin_in_device {
+                return Err(invalid(format!("KV staging plane {name} is pinned in device memory")));
+            }
+            if end > sizing.maximum {
+                return Err(invalid(format!("KV staging range exceeds the virtual extent of {name}")));
+            }
+            if unit.replace(sizing.unit_bytes).is_some_and(|unit| unit != sizing.unit_bytes) {
+                return Err(invalid("KV staging arena mixes plane unit sizes"));
+            }
+            let alignment = allocation.alignment as u64;
+            let offset = staging.first_page.checked_mul(sizing.unit_bytes);
+            let bytes = staging.pages.checked_mul(sizing.unit_bytes);
+            let (Some(offset), Some(bytes)) = (offset, bytes) else {
+                return Err(invalid("KV staging range overflows its plane"));
+            };
+            if alignment == 0 || offset % alignment != 0 || bytes % alignment != 0 {
+                return Err(invalid(format!("KV staging range of {name} is not aligned to its mapping granularity")));
+            }
+            let address = allocation
+                .address
+                .and_then(|address| address.checked_add(offset))
+                .ok_or_else(|| invalid(format!("KV staging plane {name} lacks an address")))?;
+            mappings.push((name.clone(), address, bytes));
+        }
+        let bytes = mappings[0].2;
+        total = total
+            .checked_add(bytes)
+            .ok_or_else(|| invalid("KV staging size overflows"))?;
+        chunks.push(super::cache_memory::PhysicalChunkPlan {
+            bytes,
+            tier: super::cache_memory::ChunkTier::Device,
+            mappings,
+            shared_host_group: None,
+            read_only: false,
+        });
+    }
+    let buffer = core
+        .execution
+        .as_ref()
+        .and_then(|execution| {
+            execution
+                .buffers
+                .iter()
+                .find(|buffer| buffer.name == staging.device_pages_buffer)
+        })
+        .ok_or_else(|| invalid("KV staging device-page buffer is not an execution buffer"))?;
+    if buffer.dtype != "int64" || buffer.nbytes != 8 || buffer.reference.is_none() {
+        return Err(invalid("KV staging device-page buffer must be an allocated eight-byte int64 scalar"));
+    }
+    Ok(StagingPlan { chunks, bytes: total })
 }
 
 /// Host memory budgets planned during cache sizing so post-sizing setup stages
@@ -3740,13 +3847,15 @@ impl NativeModel {
                 let max_sequence_pages =
                     max_sequence_pages(context_limit, contract.cache.page_tokens)?;
                 let minimum_pages = minimum_kv_pages(active as u64, page_tokens, ceiling)?;
-                let extent = cores
-                    .iter()
-                    .flat_map(|core| &core.allocations)
-                    .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
-                    .map(|s| s.maximum)
-                    .min()
-                    .ok_or_else(|| invalid("missing KV page allocation"))?;
+                let extent = admissible_kv_pages(
+                    cores
+                        .iter()
+                        .flat_map(|core| &core.allocations)
+                        .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
+                        .map(|s| s.maximum),
+                    contract.cache.kv_staging.as_ref(),
+                )
+                .ok_or_else(|| invalid("missing KV page allocation"))?;
                 let page_width = NonZeroU64::new(contract.cache.page_tokens as u64)
                     .ok_or_else(|| invalid("model requires a positive logical KV page size"))?
                     .get();
@@ -3896,6 +4005,16 @@ impl NativeModel {
                 )? / share,
             );
             loaded_bytes.push(loaded / share);
+        }
+        // Staging arenas are device memory outside the page pool, mapped at page ids that
+        // admission never assigns; their bytes leave each rank's budget before sizing.
+        if let Some(staging) = contract.cache.kv_staging.as_ref() {
+            for (budget, core) in available.iter_mut().zip(cores.iter()) {
+                let plan = kv_staging_plan(core, staging)?;
+                *budget = budget
+                    .checked_sub(plan.bytes)
+                    .ok_or_else(|| invalid("KV staging arenas exceed the device budget"))?;
+            }
         }
         let peers = if let Some(cluster) = self.cluster().filter(|_| !probe) {
             agree.pool(crate::offload::shard::PoolOffer {
@@ -4730,6 +4849,8 @@ impl NativeModel {
         Ok(PendingCapacityPublication {
             targets: capacity_targets,
             values: [rows, 0],
+            device_page_targets: Vec::new(),
+            device_pages: 0,
         })
     }
 
@@ -4890,6 +5011,17 @@ impl NativeModel {
             ));
         }
         let mut total_host_bytes = planned_host_bytes;
+        let staging = cores
+            .iter()
+            .map(|core| {
+                contract
+                    .cache
+                    .kv_staging
+                    .as_ref()
+                    .map_or(Ok(Vec::new()), |staging| Ok(kv_staging_plan(core, staging)?.chunks))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        total_device_bytes += staging.iter().flatten().map(|chunk| chunk.bytes).sum::<u64>();
         let phase = progress.phase("Allocate cache", Some(total_device_bytes + total_host_bytes));
         unsafe {
             NativeResources::allocate_shared_caches_across_ranks(
@@ -4898,6 +5030,7 @@ impl NativeModel {
                 &geometry,
                 &layouts,
                 replicated_allocs,
+                &staging,
                 &phase,
             )?;
         }
@@ -4916,8 +5049,24 @@ impl NativeModel {
         // the 16-byte `[rows, pages]` upload runs in `publish_cache_capacities` after
         // payload readers have joined and relocations have completed.
         let mut capacity_targets = Vec::with_capacity(self.ranks.len());
+        let mut device_page_targets = Vec::new();
         for ((rank, core), geometry) in self.ranks.iter_mut().zip(cores.iter_mut()).zip(geometry) {
             rank.cache = Some(geometry);
+            if let Some(staging) = contract.cache.kv_staging.as_ref() {
+                let reference = core
+                    .execution
+                    .as_ref()
+                    .and_then(|execution| {
+                        execution
+                            .buffers
+                            .iter()
+                            .find(|buffer| buffer.name == staging.device_pages_buffer)
+                    })
+                    .and_then(|buffer| buffer.reference.as_ref())
+                    .ok_or_else(|| invalid("KV staging device-page buffer lacks a storage reference"))?;
+                device_page_targets
+                    .push(rank.allocations[&reference.allocation].address + reference.offset);
+            }
             let binding = core
                 .execution
                 .as_ref()
@@ -4963,6 +5112,8 @@ impl NativeModel {
         Ok(PendingCapacityPublication {
             targets: capacity_targets,
             values: [rows, pages],
+            device_page_targets,
+            device_pages: local_device_pages.min(pages),
         })
     }
 
@@ -4981,6 +5132,19 @@ impl NativeModel {
                 rank.driver.check(
                     "cuMemcpyHtoD_v2",
                     (rank.driver.upload)(address, publication.values.as_ptr().cast(), 16),
+                )?;
+            }
+        }
+        let device_pages = publication.device_pages.to_le_bytes();
+        for (rank, &address) in self.ranks.iter().zip(&publication.device_page_targets) {
+            unsafe {
+                rank.driver.check(
+                    "cuCtxSetCurrent",
+                    (rank.driver.context_set)(rank.context),
+                )?;
+                rank.driver.check(
+                    "cuMemcpyHtoD_v2",
+                    (rank.driver.upload)(address, device_pages.as_ptr().cast(), 8),
                 )?;
             }
         }
@@ -5550,6 +5714,121 @@ mod tests {
             })
             .collect(),
         }
+    }
+
+    /// A staging core: three KV planes ("k", "v" with 4 KiB units, "s" with 512 B units, all
+    /// 64 KiB-aligned), a pinned plane, and an eight-byte int64 device-page buffer.
+    fn staging_core() -> Core {
+        let mut core = core(65536, 4096, 4096);
+        core.allocations.pop();
+        for (index, (name, unit, pinned)) in
+            [("k", 4096, false), ("v", 4096, false), ("s", 512, false), ("p", 4096, true)].into_iter().enumerate()
+        {
+            core.allocations.push(Allocation {
+                name: name.into(),
+                nbytes: 0,
+                alignment: 65536,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: Some(0x300000000000 + (index as u64) * 0x1000000000),
+                memory: Memory::Device,
+                sizing: Some(Sizing {
+                    capacity: 1,
+                    unit_bytes: unit,
+                    minimum: 0,
+                    maximum: 4096,
+                    pin_in_device: pinned,
+                }),
+            });
+        }
+        core.execution = Some(super::super::protobuf::wire::Execution {
+            buffers: vec![super::super::protobuf::wire::Buffer {
+                name: "kv_device_pages".into(),
+                nbytes: 8,
+                dtype: "int64".into(),
+                shape: vec![1],
+                strides: vec![1],
+                reference: Some(super::super::protobuf::wire::Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                }),
+            }],
+            ..Default::default()
+        });
+        core
+    }
+
+    fn staging(first_page: u64, pages: u64, arenas: &[&[&str]]) -> KvStaging {
+        KvStaging {
+            first_page,
+            pages,
+            arenas: arenas
+                .iter()
+                .map(|planes| crate::model::contract::StagingArena {
+                    planes: planes.iter().map(|plane| plane.to_string()).collect(),
+                })
+                .collect(),
+            device_pages_buffer: "kv_device_pages".into(),
+        }
+    }
+
+    /// Each arena maps one device chunk at the staging range of every plane it names, and
+    /// the plan charges each arena's bytes once.
+    #[test]
+    fn kv_staging_maps_each_arena_once_at_its_planes_staging_range() {
+        let core = staging_core();
+        let plan = kv_staging_plan(&core, &staging(2048, 1024, &[&["k", "v"], &["s"]])).unwrap();
+        assert_eq!(plan.bytes, 1024 * 4096 + 1024 * 512);
+        assert_eq!(plan.chunks.len(), 2);
+        let pairs = &plan.chunks[0];
+        assert_eq!(pairs.bytes, 1024 * 4096);
+        assert_eq!(pairs.tier, super::super::cache_memory::ChunkTier::Device);
+        assert_eq!(
+            pairs.mappings,
+            vec![
+                ("k".to_string(), 0x300000000000 + 2048 * 4096, 1024 * 4096),
+                ("v".to_string(), 0x301000000000 + 2048 * 4096, 1024 * 4096),
+            ]
+        );
+        assert_eq!(plan.chunks[1].mappings, vec![("s".to_string(), 0x302000000000 + 2048 * 512, 1024 * 512)]);
+    }
+
+    /// Declarations that would map outside a plane, alias a page that admission can assign
+    /// differently in two planes, or break mapping granularity fail before allocation.
+    #[test]
+    fn kv_staging_rejects_invalid_declarations() {
+        let core = staging_core();
+        let reject = |declaration: KvStaging| kv_staging_plan(&core, &declaration).unwrap_err().to_string();
+        assert!(reject(staging(2048, 0, &[&["k"]])).contains("no pages"));
+        assert!(reject(staging(2048, 1024, &[])).contains("no arena"));
+        assert!(reject(staging(2048, 1024, &[&[]])).contains("names no plane"));
+        assert!(reject(staging(2048, 1024, &[&["k"], &["k"]])).contains("twice"));
+        assert!(reject(staging(2048, 1024, &[&["x"]])).contains("unknown plane"));
+        assert!(reject(staging(2048, 1024, &[&["state"]])).contains("not a KV_PAGES"));
+        assert!(reject(staging(2048, 1024, &[&["p"]])).contains("pinned"));
+        assert!(reject(staging(3072, 2048, &[&["k"]])).contains("virtual extent"));
+        assert!(reject(staging(2048, 1024, &[&["k", "s"]])).contains("mixes"));
+        // 512-byte units need 128-page multiples to stay on 64 KiB boundaries.
+        assert!(reject(staging(2048, 64, &[&["s"]])).contains("aligned"));
+        assert!(reject(staging(2112, 1024, &[&["s"]])).contains("aligned"));
+        let mut missing = staging(2048, 1024, &[&["k"]]);
+        missing.device_pages_buffer = "absent".into();
+        assert!(reject(missing).contains("not an execution buffer"));
+        let mut wide = staging_core();
+        wide.execution.as_mut().unwrap().buffers[0].nbytes = 16;
+        assert!(kv_staging_plan(&wide, &staging(2048, 1024, &[&["k"]])).is_err());
+    }
+
+    /// Admission never reaches a staging range; without one the smallest maximum applies.
+    #[test]
+    fn admissible_kv_pages_stop_below_the_staging_range() {
+        let maxima = || [8192u64, 4096].into_iter();
+        assert_eq!(admissible_kv_pages(maxima(), None), Some(4096));
+        assert_eq!(admissible_kv_pages(maxima(), Some(&staging(2048, 1024, &[&["k"]]))), Some(2048));
+        assert_eq!(admissible_kv_pages(maxima(), Some(&staging(6144, 1024, &[&["k"]]))), Some(4096));
+        assert_eq!(admissible_kv_pages(std::iter::empty(), None), None);
     }
 
     #[test]
@@ -9772,6 +10051,7 @@ Threads:\t48
         let mut contract: PreparedContract = crate::model::testing::metadata();
         contract.cache = CacheContract {
             codec_layout: None,
+            kv_staging: None,
             page_tokens: 128,
             regions: vec![
                 HistoryRegion {

@@ -541,6 +541,36 @@ pub struct CacheContract {
     pub page_tokens: usize,
     pub regions: Vec<HistoryRegion>,
     pub page_tables: Vec<PageTableView>,
+    /// Device staging range in paged KV planes; `None` on cores without one.
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub kv_staging: Option<KvStaging>,
+}
+
+/// Page ids `[first_page, first_page + pages)` of unpinned `KV_PAGES` planes that admission
+/// never assigns. Each arena's planes map one device buffer over that range. After cache
+/// allocation, load writes the count of device-backed page ids into `device_pages_buffer`.
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct KvStaging {
+    pub first_page: u64,
+    pub pages: u64,
+    pub arenas: Vec<StagingArena>,
+    pub device_pages_buffer: String,
+}
+
+/// KV planes whose staging ranges share one physical device buffer.
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct StagingArena {
+    pub planes: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -2447,6 +2477,7 @@ mod tests {
             vision: VisionCapabilities::disabled(),
             cache: CacheContract {
                 codec_layout: None,
+                kv_staging: None,
                 page_tokens: 0,
                 regions: vec![],
                 page_tables: vec![],

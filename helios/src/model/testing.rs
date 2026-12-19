@@ -224,6 +224,7 @@ pub fn metadata() -> PreparedContract {
         vision: VisionCapabilities::disabled(),
         cache: CacheContract {
             codec_layout: None,
+            kv_staging: None,
             page_tokens: 64,
             regions: vec![],
             page_tables: vec![PageTableView {

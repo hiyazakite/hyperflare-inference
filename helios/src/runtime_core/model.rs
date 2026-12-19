@@ -1706,13 +1706,15 @@ impl NativeModel {
                     })
                     .unwrap_or(1);
                 let draft_page_offset = super::memory::draft_page_offset(&prepared);
-                let extent = cores
-                    .iter()
-                    .flat_map(|core| &core.allocations)
-                    .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
-                    .map(|s| s.maximum)
-                    .min()
-                    .unwrap_or(0);
+                let extent = super::memory::admissible_kv_pages(
+                    cores
+                        .iter()
+                        .flat_map(|core| &core.allocations)
+                        .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
+                        .map(|s| s.maximum),
+                    prepared.cache.kv_staging.as_ref(),
+                )
+                .unwrap_or(0);
                 let ceiling = if !zero_kv && context_tokens > 0 && page_width > 0 {
                     match super::memory::page_ceiling(
                         options.kv_cache_limit,
@@ -4955,6 +4957,8 @@ mod identity_tests {
                 let pending = super::super::memory::PendingCapacityPublication {
                     targets: vec![binding_addr],
                     values: negotiated_counts,
+                    device_page_targets: Vec::new(),
+                    device_pages: 0,
                 };
                 gate.advance();
                 Ok(pending)

@@ -488,8 +488,14 @@ def audio_input_capacity(*, sample_rate, channels=1, max_samples, feature_slots=
 
 
 def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_input=None, page_tokens=0, page_tables=(), graphs,
-                   frontend, regions=(), codec_layout=None, core_parameters=(), iteration_bounds=None):
+                   frontend, regions=(), codec_layout=None, core_parameters=(), iteration_bounds=None, kv_staging=None):
     """Build a version-3 `ModelContract` dict.
+
+    `kv_staging` optionally declares a device staging range of paged KV planes as
+    `{first_page, pages, arenas: [{planes: [...]}], device_pages_buffer}`: admission
+    never assigns those page ids, Helios maps one device buffer per arena over that
+    range of every plane the arena names, and after cache allocation writes the count
+    of device-backed page ids into the named eight-byte int64 buffer.
 
     `Bracketed` vision recipes whose per-patch float width differs from the legacy `1176`
     default (for example `768` for Gemma 4) must set `vision["patch_features"]`.
@@ -515,7 +521,9 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
         vision={"feature_slots": 0, "patch_features": 0,
                 **(vision or dict(features_per_request=0, max_images=0, patches_per_feature=0, patch_capacities=[]))},
         cache=dict(page_tokens=page_tokens, page_tables=list(page_tables), regions=list(regions),
-                   **({"codec_layout": codec_layout} if codec_layout else {})), graphs=graphs, frontend=frontend)
+                   **({"codec_layout": codec_layout} if codec_layout else {}),
+                   **({"kv_staging": _kv_staging(kv_staging)} if kv_staging else {})),
+        graphs=graphs, frontend=frontend)
     if core_parameters:
         result["core_parameters"] = list(core_parameters)
     if iteration_bounds is not None:
@@ -523,6 +531,19 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
     if audio_input is not None:
         result["audio_input"] = audio_input
     return result
+
+
+def _kv_staging(staging):
+    first, pages = staging.get("first_page"), staging.get("pages")
+    arenas, buffer = staging.get("arenas"), staging.get("device_pages_buffer")
+    if not _is_int(first) or first < 0 or not _is_int(pages) or pages <= 0:
+        raise ValueError("kv_staging requires a nonnegative first_page and positive pages")
+    if not arenas or any(not arena.get("planes") for arena in arenas):
+        raise ValueError("kv_staging requires arenas that each name at least one plane")
+    if not isinstance(buffer, str) or not buffer:
+        raise ValueError("kv_staging requires a device_pages_buffer name")
+    return dict(first_page=int(first), pages=int(pages), device_pages_buffer=buffer,
+                arenas=[dict(planes=[str(plane) for plane in arena["planes"]]) for arena in arenas])
 
 
 def _is_int(value):

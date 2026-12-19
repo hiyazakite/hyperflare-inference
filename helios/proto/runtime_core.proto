@@ -324,6 +324,25 @@ message CacheContract {
   repeated PageTableView page_tables = 3;
   // Optional storage description used for lossless checkpoint write-back and restore.
   CodecLayout codec_layout = 4;
+  // Optional device staging range in paged KV planes; absent on cores without one.
+  KvStaging kv_staging = 16;
+}
+// A page-id range [first_page, first_page + pages) of unpinned KV_PAGES planes that
+// admission never assigns. Load maps one device buffer per arena at that range of every
+// plane the arena names, so captured graphs can copy host-resident pages there and read
+// them from VRAM. After cache allocation, load writes the count of device-backed page ids
+// as a little-endian int64 into the eight-byte execution buffer device_pages_buffer;
+// page ids at or above it are host-backed.
+message KvStaging {
+  uint64 first_page = 1;
+  uint64 pages = 2;
+  repeated StagingArena arenas = 3;
+  string device_pages_buffer = 4;
+}
+// KV planes whose staging ranges share one physical device buffer. Planes of one arena
+// have one unit size, and captured graphs must never need two of them staged at once.
+message StagingArena {
+  repeated string planes = 1;
 }
 message CodecLayout {
   // Revision 1 describes fields within a rank's page or continuation row.

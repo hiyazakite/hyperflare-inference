@@ -4312,6 +4312,7 @@ mod tests {
                             },
                         ],
                         codec_layout: None,
+                        kv_staging: None,
                     }),
                     graphs: vec![
                         rwire::GraphContract {
@@ -4428,6 +4429,7 @@ mod tests {
                     },
                 ],
                 codec_layout: None,
+                kv_staging: None,
             },
             graphs: vec![if speculating {
                 GraphContract {

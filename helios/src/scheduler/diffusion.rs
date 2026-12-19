@@ -3167,6 +3167,7 @@ mod tests {
             vision: VisionCapabilities::disabled(),
             cache: CacheContract {
                 codec_layout: None,
+                kv_staging: None,
                 page_tokens: 0,
                 regions: vec![],
                 page_tables: vec![],
@@ -4404,6 +4405,7 @@ mod lifecycle_tests {
             vision: VisionCapabilities::disabled(),
             cache: CacheContract {
                 codec_layout: None,
+                kv_staging: None,
                 page_tokens: 0,
                 regions: vec![],
                 page_tables: vec![],
@@ -5756,6 +5758,7 @@ mod omni_tests {
             vision,
             cache: CacheContract {
                 codec_layout: None,
+                kv_staging: None,
                 page_tokens: 16,
                 regions: vec![],
                 page_tables: vec![],
@@ -6352,6 +6355,7 @@ mod omni_tests {
             },
             cache: CacheContract {
                 codec_layout: None,
+                kv_staging: None,
                 page_tokens: 0,
                 regions: vec![],
                 page_tables: vec![],

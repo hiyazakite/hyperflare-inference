@@ -633,6 +633,27 @@ drain reports the failure, stops accepting work, drains submitted frames and
 exits. Peer loss, an undrained copy or a missed reply deadline poisons the
 coordinator and requires peer drain.
 
+**Device staging range (`CacheContract.kv_staging`).** A core may declare a
+page-id range `[first_page, first_page + pages)` of unpinned `KV_PAGES` planes,
+grouped into arenas whose planes share one unit size. Admission never assigns
+those page IDs: the prepared virtual extent ends at `first_page`. Before sizing
+the device and host tiers, `allocate_caches` removes one device buffer per
+arena (`pages` times the arena's unit) from each rank's budget; cache
+allocation then maps that buffer at the range of every plane the arena names,
+alongside the plane's other chunks, so sleep and wake remap it with them. The
+range is not zeroed. After cache allocation, load writes the rank's
+device-backed page count as a little-endian `int64` into the eight-byte
+execution buffer that `device_pages_buffer` names; preparation leaves a value
+above every page ID there. Captured prefill graphs read that count, copy
+host-resident pages of prefilling requests into the range once per layer, and
+attend through a page table that points at the copies, so attention reads
+selected history rows from VRAM instead of across PCIe. Validation rejects
+arenas that are empty, repeat a plane, name a pinned, unknown, or
+non-`KV_PAGES` allocation, mix unit sizes, extend past a plane's maximum, or
+start or end off the allocation alignment, and rejects a declaration on
+replicated multi-rank caches. Cores without the field load and allocate as
+before.
+
 Two-tier VMM mapping is live-qualified on single-GPU SM103/SM120 and single-host
 TP=2 SM120. On one SM120 GPU, `flare run` with 32 device and 224 host KV pages
 exercised promotion and demotion during concurrent decode and prefix hits. On
