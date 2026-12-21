@@ -411,3 +411,20 @@
     CPU NV12-to-RGB8 conversion plus bicubic resize latency on target hardware.
     Close when live GPU NVDEC decode, live Qwen VL `video_url` serving, and
     conversion latency measurements are recorded.
+
+[ ] Add long-context prefill benchmark fixtures (16K- and 64K-token prompts)
+    and record per-configuration absolute prefill throughput baselines; none
+    is recorded in docs. Close when the fixtures run against an exported core
+    and the recorded numbers anchor future prefill changes.
+
+[ ] Evaluate packed multi-request terminal prefill for the qwen38 and
+    mistral5 recipes; `components/packed_prefill.py` is wired for deepseek41,
+    inkling2, gemma4, and qwen38_dense only. Close when each recipe declares
+    packed terminal prefill or records why its graph catalog excludes it. See
+    packed-prefill-design.md.
+
+[ ] Evaluate a preparation-time prefill chunk-size cap chosen from expert
+    residency geometry (resident versus streaming tiers) through the MoE
+    storage contract within the prefill memory budget, never by model
+    identity. Close when the plan parameterizes the cap or records why the
+    recipe default suffices.
