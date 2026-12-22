@@ -1,3 +1,48 @@
+## KV-Staging Fork (`kv-staging`)
+
+This fork of `NVIDIA/hyperflare-inference` pairs with
+[`hiyazakite/hyperflare-recipes`](https://github.com/hiyazakite/hyperflare-recipes)
+(`kv-staging` branch) to keep sparse prefill and decode throughput high under
+`--kv-cache-extend` when KV cache spills from VRAM into host RAM.
+
+### Engine changes in this repository
+
+- **Device staging range (`CacheContract.kv_staging`, Protobuf field 16):**
+  declares a page-id range `[first_page, first_page + pages)`, arenas of
+  unpinned `KV_PAGES` planes sharing one device CUDA VMM buffer over that range,
+  and an eight-byte `kv_device_pages` execution buffer. After cache allocation,
+  Helios writes each rank's device-backed page count into that buffer so
+  captured graphs distinguish VRAM pages from host-RAM pages without Python or
+  host callbacks.
+- **Lifecycle and validation:** caps admissible KV extent below `first_page`,
+  deducts arena buffers from each rank's device budget before sizing device and
+  host tiers, tracks staging chunks in each plane's physical plan across sleep
+  and wake remapping, and rejects invalid declarations (empty or duplicate
+  arenas, unknown/pinned/non-`KV_PAGES` planes, mixed unit sizes, out-of-bounds
+  or unaligned ranges, and replicated multi-rank caches).
+- **Tests:** 21 `helios` `staging` unit tests pass (`cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core --lib staging`); the replicated shared-cache test in `helios/src/runtime_core/cache_memory.rs` passes `&[]` for the staging slice parameter.
+
+### Measured SM120 results (paired stack)
+
+Measured on 1× RTX PRO 6000 Blackwell (96 GB, SM120, 300 W) serving exported
+cores via `flare run` with `--kv-cache-extend`, paired with
+[`hiyazakite/hyperflare-recipes`](https://github.com/hiyazakite/hyperflare-recipes)
+(`kv-staging`) and FlashInfer `040a51d9`:
+
+| Model & export config | Serving cache (`--memory-limit`) | Workload | Prefill | Decode | Key GPU / quality metrics |
+|---|---|---|---:|---:|---|
+| **Qwen3.8-Flash-Next 512K** (`--expert-scale-compression csf`, vision ON; core `gb202-tp1-202612222159`) | `16,128` VRAM pages (`1,032,192` tok, `+31.9%` vs `12,224` uncompressed) + `54,185` host pages (`-2G`, extend `4500k`) | `C=8 × 32K` (`bench_kv_ram.py`, 384 dec, 0% spill) | `11,715 tok/s` (`+21.5%` vs `9,645` unstaged) | **`717.6 tok/s`** all-8 steady | `b8,w6` `26.35 ms`; `8/8` needle PASS |
+| Same Qwen3.8 CSF core | Same | `C=8 × 256K` (`bench_kv_ram.py`, 384 dec) | `10,326 tok/s` | **`469.7 tok/s`** all-8 steady (`+29.8%` vs `361.9` unstaged) | `b8,w6` `38.38 ms`; `0` promotions, `0` preemptions; `8/8` needle PASS |
+| Same Qwen3.8 CSF core | Same | `C=8 × 256K` (`bench_c8_decode.py`, seed `c8decode256k`, 1024 dec, ~100% cached) | `201.2s` pure prefill | **`504.1 tok/s`** all-8 agg (`63.0 tok/s` per-req mean) | `b8,w6` `40.65 ms`; MTP acc `51.6%` (`5,032/9,745`) |
+| **Mistral 5 Nano 1M** (`--gdp-quantization mxfp8 --draft-head-quantization nvfp4 --mtp-draft-tokens 7 --mtp-local-window 2048`; core `gb202-tp1-202612221958`) | `84,864` VRAM pages (`5,431,296` tok, `+46.5%` vs `57,920` without `--mtp-local-window 2048`) + `40,136` host pages (`-2078M`, extend `8M`) | `C=8 × 950K` (`bench_c8_decode.py`, seed `c8decode950k`, 1024 dec, 100% cached) | `591.3s` (`12,852 tok/s`; vs `850.1s` row-staged, `2,520 tok/s` unstaged) | **`447.8 tok/s`** all-8 agg (`56.0 tok/s` per-req mean; `+32.3%` vs `338.4` baseline, `+11.8%` vs `400.5` row-staged) | MTP acc `54.6%`; `b8,w2` `29.70 ms`, `b8,w4` `39.86 ms` (vs `53.35 ms` baseline) |
+
+**Limitations:** Single-GPU SM120 runs with one measurement per configuration.
+Results reflect the combined stack (engine + recipes + FlashInfer `040a51d9` +
+export flags listed above). Multi-rank TP and SM103/SM121 execution are
+untested.
+
+---
+
 <p align="center">
   <img src="docs/images/hyperflare.png" alt="Flare — ASCII wordmark above a supermassive solar flare" width="912">
 </p>
