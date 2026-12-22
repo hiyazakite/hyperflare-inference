@@ -4003,6 +4003,7 @@ mod tests {
                 &geometries,
                 &layouts,
                 &replicated,
+                &[],
                 &phase,
             )
             .unwrap();
