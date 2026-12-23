@@ -16,6 +16,7 @@ pub use describe::InspectionOptions;
 pub mod address_space;
 mod va_guard;
 mod deployment_select;
+pub use deployment_select::plan;
 #[cfg(windows)]
 mod wddm;
 pub use deployment_select::{
@@ -24,7 +25,9 @@ pub use deployment_select::{
     SelectedDeployment, select_cluster_deployment,
 };
 mod device_memory;
-pub use device_memory::{DeviceCapability, NvmlDeviceIdentity, nvml_indices_match_cuda_order};
+pub use device_memory::{
+    DeviceCapability, NvmlDeviceIdentity, nvml_indices_match_cuda_order, probe_device_memory_class,
+};
 pub mod driver;
 mod engram;
 #[cfg(test)]
@@ -56,13 +59,15 @@ mod peer_access;
 mod persistent_worker;
 pub use persistent_worker::WorkerState;
 pub mod policy;
+pub use policy::DeviceMemoryClass;
 pub mod preparation;
 mod protection;
 mod protobuf;
 pub use protobuf::wire;
 pub use preparation::{
     PREPARATION_MANIFEST_VERSION, compatible_for_combine, compatible_for_weight_reuse,
-    from_legacy_rebuild_manifest, resolve_preparation, validate_preparation_manifest,
+    from_legacy_rebuild_manifest, preparation_json, resolve_preparation,
+    validate_preparation_manifest,
 };
 pub fn validate_sampling_defaults(value: &wire::DefaultSamplingParameters) -> crate::Result<()> {
     protobuf::sampling_defaults(value.clone()).map(|_| ())
@@ -98,7 +103,7 @@ pub use archive::{
     CoreFile, LegacyHeader, LegacyLayout, MAX_LEGACY_HEADER, MAX_LEGACY_INDEX, MAX_LEGACY_PAYLOAD,
     core_companions, is_snapshot_blob_name, read_legacy_header, validate_companion_filename,
 };
-pub use limits::{KvCacheExtend, KvCacheLimit, MemoryLimit, PoolMemoryLimit};
+pub use limits::{KvCacheExtend, KvCacheLimit, MemoryLimit, NumericMemoryLimit, PoolMemoryLimit};
 pub use model::{
     CacheAgreement, ClusterRank, NativeModel, RankNeeds, RoceSpec, core_cluster,
     core_requires_closed_ring_proxy, rank_needs, rank_ranges, reserve_bytes,
@@ -375,8 +380,8 @@ pub struct NativeResources {
     cold_wake_tuning_graphs: Vec<sleep::ColdWakeTuningGraph>,
     reservations: Vec<(u64, usize)>,
     execution: Option<protobuf::wire::Execution>,
-    // An integrated GPU (GB10) registers host memory without pinning it.
-    integrated: bool,
+    // Probed memory topology (`is_unified()` identifies unified-DRAM GPUs such as GB10).
+    memory_class: policy::DeviceMemoryClass,
     // Windows WDDM and devices lacking identity-addressed host registration back MappedHost via CUDA VMM.
     host_vmm: bool,
     events: HashMap<String, Handle>,
@@ -1003,7 +1008,7 @@ fn collect_tuning_exclusive_stateless_modules(
             early_modules.contains(module.name.as_str())
                 && !retained_modules.contains(module.name.as_str())
                 && module.globals.is_empty()
-                && module.name != crate::queued_copy::MODULE_NAME
+                && !crate::queued_copy::is_module_name(&module.name)
                 && codec_gpu_module != Some(module.name.as_str())
         })
         .map(|module| module.name.clone())
@@ -1506,6 +1511,7 @@ impl NativeResources {
             owner.load_payload(files, &core, &phase, 1)?;
             owner.prepare_kernels(files, &core, &phase, None, false)?;
             owner.prepare_graphs(files, &core, &phase)?;
+            owner.init_single_rank_grammar_delivery(&core)?;
             owner.functions.clear();
         }
         phase.finish("");
@@ -1647,7 +1653,10 @@ impl NativeResources {
                 cold_wake_tuning_graphs: Vec::new(),
                 reservations: vec![],
                 execution: core.execution.clone(),
-                integrated: integrated != 0,
+                memory_class: device_memory::probe_device_memory_class(
+                    integrated != 0,
+                    core.architecture,
+                ),
                 host_vmm,
                 events: HashMap::new(),
                 cache: None,
@@ -1988,7 +1997,7 @@ impl NativeResources {
         {
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let (device_result, host_result) = std::thread::scope(|scope| {
-                let integrated = self.integrated;
+                let integrated = self.is_unified();
                 let existing = &self.allocations;
                 let cancel_ref = &cancel;
                 let host_worker = std::thread::Builder::new()
@@ -2134,7 +2143,7 @@ impl NativeResources {
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let (mapped, pending) = unsafe {
                 prepare_mapped_host_vmas(
-                    self.integrated,
+                    self.is_unified(),
                     &self.peer_readers,
                     &self.allocations,
                     core,
@@ -2146,6 +2155,10 @@ impl NativeResources {
             unsafe { self.register_pending_mapped_host(core, pending, None, &cancel)? };
         }
         Ok(())
+    }
+
+    pub(super) const fn is_unified(&self) -> bool {
+        self.memory_class.is_unified()
     }
 
     fn peer_intervals(&self) -> Vec<(u64, u64)> {
@@ -2572,7 +2585,7 @@ impl NativeResources {
                 if self.unloaded_early_modules.contains(&module.name) {
                     let still_needed = active_surviving_modules.contains(module.name.as_str())
                         || !module.globals.is_empty()
-                        || module.name == crate::queued_copy::MODULE_NAME;
+                        || crate::queued_copy::is_module_name(&module.name);
                     if !still_needed {
                         phase.advance(1);
                         continue;
@@ -3113,39 +3126,57 @@ impl NativeResources {
             }
             if let Some(execution) = core.execution.as_ref()
                 && let Some(gd) = execution.grammar_delivery.as_ref()
+                && !self.events.contains_key(&gd.ready_event)
             {
-                let event = *self
-                    .events
-                    .get(&gd.ready_event)
-                    .ok_or_else(|| invalid("grammar delivery ready_event missing"))?
-                    as usize;
-                let req_cap = protobuf::size(execution.max_active)?
-                    .checked_next_power_of_two()
-                    .ok_or_else(|| invalid("execution max_active overflow"))?;
-                let completion_cap = crate::execution::resolve_completion_token_capacity(
-                    execution.completion_token_capacity,
-                );
-                let descriptor = crate::grammar_delivery::Descriptor {
-                    mailbox_buffer: gd.mailbox_buffer.clone(),
-                    row_mask_index_buffer: gd.row_mask_index_buffer.clone(),
-                    masks_buffer: gd.masks_buffer.clone(),
-                    ready_event: gd.ready_event.clone(),
-                    max_packed_rows: gd.max_packed_rows as usize,
-                    mask_words: gd.mask_words as usize,
-                    commit_token_capacity: gd.commit_token_capacity as usize,
-                    readiness_interval: gd.readiness_interval.map(|v| v as usize),
-                };
-                let controller = crate::grammar_delivery::Controller::new(
-                    descriptor,
-                    req_cap,
-                    completion_cap,
-                    self.execution_context() as usize,
-                    self.device,
-                )?;
-                self.grammar_delivery = Some(crate::grammar_delivery::Binding { controller, event });
+                return Err(invalid("grammar delivery ready_event missing"));
             }
         }
         Ok(())
+    }
+
+    pub(in crate::runtime_core) fn resolve_grammar_delivery_event(
+        &self,
+        core: &Core,
+    ) -> Result<Option<(crate::grammar_delivery::Descriptor, usize, usize, usize)>> {
+        let Some(execution) = core.execution.as_ref() else {
+            return Ok(None);
+        };
+        let Some(gd) = execution.grammar_delivery.as_ref() else {
+            return Ok(None);
+        };
+        let event = *self
+            .events
+            .get(&gd.ready_event)
+            .ok_or_else(|| invalid("grammar delivery ready_event missing"))?
+            as usize;
+        let req_cap = protobuf::size(execution.max_active)?
+            .checked_next_power_of_two()
+            .ok_or_else(|| invalid("execution max_active overflow"))?;
+        let completion_cap = crate::execution::resolve_completion_token_capacity(
+            execution.completion_token_capacity,
+        );
+        let descriptor = crate::grammar_delivery::Descriptor {
+            mailbox_buffer: gd.mailbox_buffer.clone(),
+            row_mask_index_buffer: gd.row_mask_index_buffer.clone(),
+            masks_buffer: gd.masks_buffer.clone(),
+            ready_event: gd.ready_event.clone(),
+            max_packed_rows: gd.max_packed_rows as usize,
+            mask_words: gd.mask_words as usize,
+            commit_token_capacity: gd.commit_token_capacity as usize,
+            readiness_interval: gd.readiness_interval.map(|v| v as usize),
+        };
+        Ok(Some((descriptor, req_cap, completion_cap, event)))
+    }
+
+    pub(super) fn bind_grammar_delivery(&mut self, binding: crate::grammar_delivery::Binding) {
+        self.grammar_delivery = Some(binding);
+    }
+
+    pub(in crate::runtime_core) fn init_single_rank_grammar_delivery(
+        &mut self,
+        core: &Core,
+    ) -> Result<()> {
+        attach_grammar_delivery_ranks(std::slice::from_mut(self), std::slice::from_ref(core), false)
     }
 
     /// True when at least one graph contains a Copy Engine `Node::Copy` targeting `Memory::Peer`.
@@ -3937,6 +3968,68 @@ fn drain_rank_execution(
         return false;
     }
     sync_context()
+}
+
+pub(in crate::runtime_core) fn attach_grammar_delivery_ranks(
+    ranks: &mut [NativeResources],
+    cores: &[Core],
+    is_remote_peer: bool,
+) -> Result<()> {
+    if ranks.is_empty() {
+        return Ok(());
+    }
+    if ranks.len() != cores.len() {
+        return Err(invalid("grammar_delivery rank count differs from its cores"));
+    }
+    // Release any controller bound during an earlier batch-sizing probe before rebinding.
+    for rank in ranks.iter_mut().rev() {
+        rank.release_grammar_delivery();
+    }
+    let Some((descriptor, req_cap, completion_cap, rank0_event)) =
+        ranks[0].resolve_grammar_delivery_event(&cores[0])?
+    else {
+        return Ok(());
+    };
+    if is_remote_peer {
+        if ranks.len() != 1 {
+            return Err(invalid(
+                "remote peer grammar_delivery requires exactly one local rank",
+            ));
+        }
+        let controller = crate::grammar_delivery::Controller::new_peer(
+            descriptor,
+            req_cap,
+            completion_cap,
+            ranks[0].execution_context() as usize,
+            ranks[0].device,
+        )?;
+        ranks[0].bind_grammar_delivery(crate::grammar_delivery::Binding {
+            controller,
+            rank: 0,
+            event: rank0_event,
+        });
+        return Ok(());
+    }
+    let world = ranks.len();
+    let controller = crate::grammar_delivery::Controller::new_with_world(
+        descriptor,
+        req_cap,
+        completion_cap,
+        world,
+        ranks[0].execution_context() as usize,
+        ranks[0].device,
+    )?;
+    for (rank_idx, (rank, core)) in ranks.iter_mut().zip(cores.iter()).enumerate() {
+        let (_, _, _, event) = rank
+            .resolve_grammar_delivery_event(core)?
+            .ok_or_else(|| invalid("rank missing grammar_delivery descriptor"))?;
+        rank.bind_grammar_delivery(crate::grammar_delivery::Binding {
+            controller: std::sync::Arc::clone(&controller),
+            rank: rank_idx,
+            event,
+        });
+    }
+    Ok(())
 }
 
 impl NativeResources {

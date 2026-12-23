@@ -1342,7 +1342,7 @@ impl GraphExecutor {
         #[cfg(windows)]
         let queued_copy = match manifest.queued_upload_module {
             Some(module) if manifest.async_transfer_channels != 0
-                && model.is_single_engine_wddm_sm89(manifest.device)? =>
+                && model.is_single_engine_wddm_sm8x(manifest.device)? =>
             {
                 // The signed rank owns the module until the executor drains both frames.
                 Some(crate::queued_copy::QueuedCopy::resolve(|name| unsafe {
@@ -2713,6 +2713,35 @@ impl GraphExecutor {
             gd.drain().map_err(Error::drain)?;
         }
         Ok(())
+    }
+
+    /// Deliver compact grammar bitmasks replicated from rank zero into this peer rank's
+    /// active staging frame and release its readiness flag.
+    pub(crate) fn deliver_grammar_masks(
+        &self,
+        fence: Fence,
+        dma_rows: usize,
+        used_compact_rows: usize,
+        row_mask_index: &[i32],
+        compact_masks: &[i32],
+    ) -> Result<()> {
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        let gd = resources.grammar_delivery.as_ref().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::State,
+                "received replicated grammar masks without Execution.grammar_delivery",
+            )
+        })?;
+        gd.deliver_replicated(
+            fence.0,
+            dma_rows,
+            used_compact_rows,
+            row_mask_index,
+            compact_masks,
+        )
     }
 
     /// True when the rank's collective transport requests a between-frame sequence rollover.

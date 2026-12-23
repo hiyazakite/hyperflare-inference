@@ -237,9 +237,23 @@ After reachability pruning, retained recipe weight views serialize into
 `BundleIndex.rebuild_weights` and then `RankBody`'s `PreparedWeightCatalog`
 (stored inline or as a single zstd level-3 frame checked against decoded-size
 bounds before single-catalog decompression); meta tensors, discarded storage,
-and disposable scratch are marked unavailable. Designed, not implemented: a
-recipe importer and core rebuild command consuming those catalogs. `flare
-inspect` exposes `preparation` / `rebuild` (from the verified selected
+and disposable scratch are marked unavailable. `PreparedWeightImporter`
+(`ignition/preparation/prepared_weights.py`, backed by Heliopause's
+`export_open_prepared_core` in `heliopause/src/export/prepared_import.rs`)
+authenticates a signed payload core through Helios's Ed25519 and payload
+SHA-256 verifier, validates each rank's `PreparedWeightCatalog` (catalog
+version, fixed non-peer allocations, dtype widths, layout extents, relocation
+exclusion, weight-payload roles, and availability), materializes live PyTorch
+tensors while preserving strides, storage aliasing, and checkpoint provenance,
+and validates target `PreparationManifest` compatibility against the source
+deployment. `ignition rebuild CORE [options]` (`ignition/cli/rebuild.py`)
+hydrates baseline preparation parameters from the authenticated
+`PreparationManifest`, overlays explicit CLI serving-profile overrides, invokes
+`Recipe.rebuild(importer, plan, ...)` on a single host without reading the
+source checkpoint, preserves the source core's recorded license, and exports a
+signed runtime core. Multi-host core rebuild (`--ranks > 1`) and per-recipe
+`Recipe.rebuild` callbacks in external recipe packages are not yet implemented.
+`flare inspect` exposes `preparation` / `rebuild` (from the verified selected
 deployment or bounded `--unverified` primary metadata) and per-rank
 `rebuild_weights` (`version`, `tensors`, `unavailable`; `--all` includes full
 `RebuildWeights` or `PreparedWeightCatalog` catalogs) for both logical-resource
@@ -445,7 +459,7 @@ early `cuInit(0)` driver state enter the launcher before `CUDA_VISIBLE_DEVICES`
 is finalized. Flare sets `CUDA_FORCE_PRELOAD_LIBRARIES=0` and
 `CUDA_DISABLE_JIT=1` (missing native cubins fail loading instead of
 JIT-compiling PTX), and defaults `CUDA_DEVICE_MAX_CONNECTIONS=32` when
-selecting more than one local GPU unless already set to a non-empty value.
+selecting one or more local GPUs unless already set to a non-empty value.
 
 **Deployment selection and async pool sizing.** When a payload core offers
 multiple deployments for one TP size, callers may pin one directly with
@@ -560,12 +574,27 @@ captured transport strides and completion-frame extent.
 pools reserve full virtual extents in the upper half of each rank's 1 TiB
 reservation (fixed resources occupy the lower half) and store no payload. For
 shared peer caches, Helios maps the owning rank's physical prefix and grants
-readers access; peer records allocate no storage. After fixed resources,
-kernels, and selected graphs load and upload, Helios leaves 64 MiB for driver
-overhead plus optional `reserve_bytes` (default `0`), taking the minimum
-remaining budget across ranks (Linux `MemAvailable` capped by CUDA device total
-on integrated GPUs; CUDA free device memory on discrete GPUs). Dedicated rows
-comprise null row `0` plus `selected_concurrency * execution_rows_per_request`.
+readers access. Peer records allocate no storage. After loading fixed resources,
+kernels and selected graphs, Helios sizes caches against the smallest remaining
+rank budget. Discrete GPUs use free CUDA device memory. Integrated GPUs share
+one host budget, bounded on Linux by `MemAvailable` and the CUDA device total.
+
+Automatic and greedy sizing retain the 64 MiB driver margin, the core reserve,
+and any unified-memory host reserves across three probed device memory classes
+(`discrete`, `unified_dedicated`, and `unified_shared`). On `unified_shared`
+hosts ([Windows RTX Spark](windows.md)), automatic sizing without
+`--memory-limit` caps combined host and device usage at half of CUDA-visible
+memory across the host's integrated ranks, caps automatic concurrency at 4
+(versus 8 on `unified_dedicated` and `max_active` on `discrete`), and bounds
+`--kv-cache-limit auto` to `max_sequence_tokens + (active - 1) *
+min(max_sequence_tokens, 32,768)` tokens plus draft pages. Automatic concurrency
+sheds down to 2 slots to preserve full sequence length (or 131,072 KV tokens on
+`DEVICE_POOL` deployments) before shrinking KV capacity toward the
+8,192-token/slot survival floor. Numeric `--memory-limit` values replace the
+shared ceiling and implicit reserves. See
+[runtime memory limits](cli-design.md#runtime-memory-limits).
+
+Dedicated rows comprise null row `0` plus `selected_concurrency * execution_rows_per_request`.
 When `row_bytes >= 2 * alignment`, Helios aliases the `floor(row_bytes /
 alignment)` leading full granules of null row `0` onto one shared zeroed
 physical granule while uniquely backing row `0`'s partial tail and all live

@@ -5,10 +5,11 @@
     exclusion in runtime_core/stack_limit.rs as a proven portable bound or
     allowing automatic sizing to lower a printf-bearing core's recorded limit.
 
-[ ] Extend Execution.grammar_delivery to multi-rank single-host TP and
-    multi-host RoCE topologies (removing the single-rank load-time rejection in
-    helios/src/runtime_core/model.rs and verifying multi-GPU mask delivery and
-    teardown on real TP hardware).
+[ ] Qualify Execution.grammar_delivery on a two-host RoCE deployment with an
+    exported multi-host TP core (single-host multi-GPU TP and multi-GPU socket
+    parallel mask replication/teardown are implemented and verified on multi-GPU
+    CUDA hardware; cross-host RoCE fabric latency and end-to-end exported TP
+    core serving remain to be measured on a two-host pair).
 
 [ ] Run end-to-end `flare run <core> --prefix-cache-memory <size> --prefix-cache-disk <dir>`
     A/B startup timing checks against `main` under Linux THP `enabled=madvise,
@@ -173,8 +174,12 @@
     (`helios/src/core/cache.rs`, `flare-cli/src/distribution.rs`). See
     core-format-design.md and orbit.md.
 
-[ ] Implement the recipe importer that validates a prepared-weight catalog and
+[x] Implement the recipe importer that validates a prepared-weight catalog and
     the core rebuild command designed in runtime-core-design.md.
+
+[ ] Implement multi-host core rebuild (`--ranks > 1`) and `Recipe.rebuild`
+    callbacks in external recipe packages (`hyperflare-recipes`) consuming
+    `PreparedWeightImporter`. See runtime-core-design.md.
 
 [ ] Run the host offload isolation measurements for the memory tier and the
     composite store with qualify/host_cache_isolation.py in

@@ -5405,6 +5405,7 @@ fn http_state_for_manifest(
         images: None,
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        websockets: Arc::default(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
@@ -5414,6 +5415,7 @@ fn http_state_for_manifest(
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key,
+        allowed_origins: Vec::new(),
         videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -10739,6 +10741,7 @@ fn partial_grammar_delivery_core_disables_async_grammar_for_uncovered_requests()
     let mut manifest = crate::model::testing::manifest(&fixture.config);
     manifest.grammar_delivery = Some(crate::grammar_delivery::Binding {
         controller: controller.clone(),
+        rank: 0,
         event: 0x1,
     });
     for g in &mut manifest.graphs {
@@ -16408,6 +16411,11 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
                         remaining_checkpoints: 1,
                     }));
                 }
+                AdminCommand::EvictPrefixBranch { reply, .. } => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                    }
+                }
                 AdminCommand::Sleep {
                     level,
                     timeout: _,
@@ -16484,6 +16492,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         images: None,
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        websockets: Arc::default(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
@@ -16493,6 +16502,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key: Some("secret-admin-key".into()),
+        allowed_origins: Vec::new(),
         videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -16758,6 +16768,11 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
                 AdminCommand::CacheReset(reply) => {
                     let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                 }
+                AdminCommand::EvictPrefixBranch { reply, .. } => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                    }
+                }
                 AdminCommand::Sleep {
                     level,
                     timeout: _,
@@ -16832,6 +16847,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         images: None,
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        websockets: Arc::default(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
@@ -16841,6 +16857,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key: None,
+        allowed_origins: Vec::new(),
         videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -17221,6 +17238,11 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
                 AdminCommand::CacheReset(reply) => {
                     let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                 }
+                AdminCommand::EvictPrefixBranch { reply, .. } => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                    }
+                }
                 AdminCommand::Sleep {
                     level,
                     timeout: _,
@@ -17302,12 +17324,14 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         images: None,
         frontend_slots: Arc::new(Semaphore::new(4)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        websockets: Arc::default(),
         max_body_bytes: 65536,
         frontend_capacity: 4,
         ingress_capacity: 4,
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key: None,
+        allowed_origins: Vec::new(),
         videos: None,
         voice_store: None,
         responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -17529,6 +17553,11 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
                 AdminCommand::CacheReset(reply) => {
                     let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                 }
+                AdminCommand::EvictPrefixBranch { reply, .. } => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                    }
+                }
                 AdminCommand::Sleep { level, reply, .. } => {
                     let result = controller_for_worker.sleep(level).map(|o| {
                         *state_for_worker.lock().unwrap() = controller_for_worker.status();
@@ -17623,12 +17652,14 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         images: None,
         frontend_slots: Arc::new(Semaphore::new(4)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        websockets: Arc::default(),
         max_body_bytes: 65536,
         frontend_capacity: 4,
         ingress_capacity: 4,
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key: None,
+        allowed_origins: Vec::new(),
         videos: None,
         voice_store: None,
         responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -17810,12 +17841,14 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         images: None,
         frontend_slots: Arc::new(Semaphore::new(4)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        websockets: Arc::default(),
         max_body_bytes: 65536,
         frontend_capacity: 4,
         ingress_capacity: 4,
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key: None,
+        allowed_origins: Vec::new(),
         videos: None,
         voice_store: None,
         responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -18421,12 +18454,14 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         images: None,
         frontend_slots: Arc::new(Semaphore::new(4)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        websockets: Arc::default(),
         max_body_bytes: 65536,
         frontend_capacity: 4,
         ingress_capacity: 4,
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key: None,
+        allowed_origins: Vec::new(),
         videos: None,
         voice_store: None,
         responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -18955,6 +18990,11 @@ impl ControlledWakeHarness {
                     AdminCommand::CacheReset(reply) => {
                         let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                     }
+                    AdminCommand::EvictPrefixBranch { reply, .. } => {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                        }
+                    }
                     AdminCommand::Sleep {
                         level,
                         timeout: _,
@@ -19036,12 +19076,14 @@ impl ControlledWakeHarness {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(4)),
             ingress_slots: Arc::new(Semaphore::new(4)),
+            websockets: Arc::default(),
             max_body_bytes: 65536,
             frontend_capacity: 4,
             ingress_capacity: 4,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            allowed_origins: Vec::new(),
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -22561,4 +22603,129 @@ fn handle_sleep_flushes_pending_publications_and_deferred_stores_before_unmappin
     assert_eq!(report.level, 1);
     assert_eq!(flushed_keys.lock().unwrap().len(), 2);
     assert!(worker.scheduler.prefix_cache_empty());
+}
+
+#[test]
+fn gpu_only_policy_skips_host_offload_and_evict_prefix_branch_reaps_cancelled_request() {
+    use crate::cache::{PrefixCacheWritePolicy, PrefixHistory};
+
+    let mut fixture = Fixture::new();
+    fixture.config.prepared_sequence_tokens = 256;
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = prompt_capture_worker(&fixture, rx);
+    worker.attach_store(Some(Box::new(two_prompt_store(fixture.config.identity))));
+
+    // 1. Default trunk request (64 tokens) publishes to VRAM and MemoryStore.
+    let trunk_tokens = vec![17u32; 64];
+    let (trunk_in, _trunk_gen) = fixture.incoming(trunk_tokens.clone(), 1);
+    worker.enqueue(vec![trunk_in]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    assert!(worker.publish().unwrap());
+    assert!(worker.service_store().unwrap());
+    assert!(worker.service_store().unwrap());
+
+    let mut trunk_history = PrefixHistory::new(fixture.config.identity);
+    trunk_history.append(&trunk_tokens, &[]).unwrap();
+    assert!(
+        worker
+            .store
+            .as_mut()
+            .unwrap()
+            .lookup(&trunk_history, 0, 65)
+            .is_some_and(|hit| Some(hit.key) == trunk_history.key_at(64)),
+        "trunk Default request must populate MemoryStore"
+    );
+
+    // 2. Ephemeral GpuOnly branch extending trunk (128 tokens) publishes in VRAM
+    //    without offering to MemoryStore.
+    let mut branch_tokens = trunk_tokens.clone();
+    branch_tokens.extend(vec![29u32; 64]);
+    let (mut branch_in, branch_gen) = fixture.incoming(branch_tokens.clone(), 2);
+    branch_in.prompt.cache_write_policy = PrefixCacheWritePolicy::GpuOnly;
+    worker.enqueue(vec![branch_in]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Restore, 5, None);
+    advance(&mut worker, GraphKind::Prefill, 6, Some(1));
+    advance(&mut worker, GraphKind::Snapshot, 7, None);
+    assert!(!worker.service_store().unwrap());
+
+    let mut branch_history = PrefixHistory::new(fixture.config.identity);
+    branch_history.append(&branch_tokens, &[]).unwrap();
+    assert!(
+        worker
+            .store
+            .as_mut()
+            .unwrap()
+            .lookup(&branch_history, 64, 129)
+            .is_none(),
+        "GpuOnly branch must not be offered to MemoryStore"
+    );
+    assert_eq!(worker.scheduler.stats().cached_checkpoints, 2);
+
+    // 3. Drop the in-flight branch Generation (cancelling the request) and immediately
+    //    issue EvictPrefixBranch above trunk (64 tokens): handle_admin_command must
+    //    reap the cancellation first so the branch checkpoint unpins and evicts right away.
+    struct IdleExecutor(ExecutionManifest);
+    impl RuntimeExecutor for IdleExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.0
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    drop(branch_gen);
+    let mut executor = IdleExecutor(crate::model::testing::manifest(&fixture.config));
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::EvictPrefixBranch {
+                histories: vec![branch_history],
+                retain_up_to_tokens: 64,
+                reply: Some(reply_tx),
+            },
+        )
+        .unwrap();
+    let report = reply_rx.recv().unwrap().unwrap();
+    assert_eq!(report.evicted_checkpoints, 1);
+    assert_eq!(report.evicted_pages, 1);
+    assert_eq!(report.remaining_checkpoints, 1);
+    assert_eq!(worker.scheduler.stats().cached_checkpoints, 1);
 }
